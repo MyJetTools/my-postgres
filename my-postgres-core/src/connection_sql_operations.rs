@@ -547,6 +547,59 @@ impl PostgresConnection {
         Ok(())
     }
 
+    pub async fn upsert_and_get_value<
+        's,
+        TSelectEntity: SelectEntity,
+        TInsertEntity: SqlInsertModel + std::fmt::Debug,
+    >(
+        &self,
+        table_name: &str,
+        update_conflict_type: &UpdateConflictType<'s>,
+        entity: &TInsertEntity,
+        sql_request_timeout: Duration,
+        is_debug: bool,
+        #[cfg(feature = "with-logs-and-telemetry")] telemetry_context: Option<&MyTelemetryContext>,
+    ) -> Result<TSelectEntity, MyPostgresError> {
+        let sql_data = crate::sql::build_upsert_and_get_value_sql::<TSelectEntity, _>(
+            entity,
+            table_name,
+            update_conflict_type,
+        );
+
+        let ctx = RequestContext::new(
+            sql_request_timeout,
+            format!("upsert_and_get_value into table {}", table_name),
+            is_debug,
+            #[cfg(feature = "with-logs-and-telemetry")]
+            telemetry_context,
+        );
+
+        let result = self
+            .execute_sql_as_vec(&sql_data, |row| TSelectEntity::from(row), &ctx)
+            .await;
+
+        match result {
+            // A single-row INSERT returns at most one row. Without a WHERE on DO SELECT it is
+            // exactly one, unless e.g. a BEFORE INSERT trigger returned NULL and skipped the insert.
+            Ok(mut rows) => rows.pop().ok_or_else(|| {
+                MyPostgresError::Other(format!(
+                    "upsert_and_get_value into table {} returned no row",
+                    table_name
+                ))
+            }),
+            Err(err) => {
+                if is_debug {
+                    println!(
+                        "Error upserting and getting entity: {:?}. Err: {:?}",
+                        entity, err
+                    );
+                }
+
+                Err(err)
+            }
+        }
+    }
+
     pub async fn delete<TWhereModel: SqlWhereModel + std::fmt::Debug>(
         &self,
         table_name: &str,

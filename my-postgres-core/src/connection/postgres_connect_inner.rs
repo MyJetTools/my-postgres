@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     future::Future,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -248,6 +249,8 @@ impl PostgresConnectionInner {
         sql: &SqlData,
         ctx: &crate::RequestContext,
     ) -> Result<u64, MyPostgresError> {
+        // Cloned only for a retry - see renumber below
+        let mut ctx = Cow::Borrowed(ctx);
         let mut start_connection = false;
         let sw = StopWatch::new();
 
@@ -286,6 +289,8 @@ impl PostgresConnectionInner {
                         }
                         Err(err) => {
                             self.handle_error(err, &ctx)?;
+                            // The failed attempt has written its event: the next is one of its own
+                            ctx.to_mut().renumber();
                         }
                     }
                 }
@@ -301,6 +306,8 @@ impl PostgresConnectionInner {
         sql: &SqlData,
         ctx: &crate::RequestContext,
     ) -> Result<Vec<Row>, MyPostgresError> {
+        // Cloned only for a retry - see renumber below
+        let mut ctx = Cow::Borrowed(ctx);
         let mut start_connection = false;
 
         let is_debug = std::env::var("DEBUG_SQL").is_ok();
@@ -342,6 +349,8 @@ impl PostgresConnectionInner {
                         }
                         Err(err) => {
                             self.handle_error(err, &ctx)?;
+                            // The failed attempt has written its event: the next is one of its own
+                            ctx.to_mut().renumber();
                         }
                     };
                 }
@@ -357,6 +366,7 @@ impl PostgresConnectionInner {
         sql: &SqlData,
         ctx: crate::RequestContext,
     ) -> Result<PostgresReadStream<TEntity>, MyPostgresError> {
+        let query_ctx = numbered_for_stream_query(&ctx);
         let mut start_connection = false;
 
         loop {
@@ -380,7 +390,7 @@ impl PostgresConnectionInner {
                         connection_access.query_raw(sql.sql.as_str(), params.into_iter());
 
                     let stream = self
-                        .execute_with_timeout(Some(&sql.sql), execution, &ctx)
+                        .execute_with_timeout(Some(&sql.sql), execution, &query_ctx)
                         .await?;
 
                     return Ok(PostgresReadStream::new(
@@ -402,6 +412,7 @@ impl PostgresConnectionInner {
         sql: &SqlData,
         ctx: &crate::RequestContext,
     ) -> Result<PostgresRowReadStream, MyPostgresError> {
+        let query_ctx = numbered_for_stream_query(ctx);
         let mut start_connection = false;
         loop {
             if start_connection {
@@ -424,7 +435,7 @@ impl PostgresConnectionInner {
                         connection_access.query_raw(sql.sql.as_str(), params.into_iter());
 
                     let stream = self
-                        .execute_with_timeout(Some(&sql.sql), execution, &ctx)
+                        .execute_with_timeout(Some(&sql.sql), execution, &query_ctx)
                         .await?;
 
                     return Ok(PostgresRowReadStream::new(
@@ -444,7 +455,7 @@ impl PostgresConnectionInner {
     pub async fn execute_bulk_sql<'s>(
         &self,
         sql_with_params: Vec<SqlData>,
-        ctx: crate::RequestContext,
+        mut ctx: crate::RequestContext,
     ) -> Result<(), MyPostgresError> {
         if std::env::var("DEBUG_SQL").is_ok() {
             if let Some(first_value) = sql_with_params.get(0) {
@@ -506,6 +517,8 @@ impl PostgresConnectionInner {
                 Ok(_) => return Ok(()),
                 Err(err) => {
                     self.handle_error(err, &ctx)?;
+                    // The failed commit has written its event: the next is one of its own
+                    ctx.renumber();
                     start_connection = true;
                 }
             }
@@ -578,6 +591,16 @@ impl PostgresConnectionInner {
 
         Ok(())
     }
+}
+
+/// The context of the query which opens a stream. The read of the stream is the event of the
+/// operation and keeps the numbers the operation took as it started: the consumer's events,
+/// numbered while the rows are read, come after it. The query is an event within it - one of
+/// its own, numbered as it starts.
+pub(super) fn numbered_for_stream_query(ctx: &crate::RequestContext) -> crate::RequestContext {
+    let mut query_ctx = ctx.clone();
+    query_ctx.renumber();
+    query_ctx
 }
 
 #[cfg(feature = "with-logs-and-telemetry")]

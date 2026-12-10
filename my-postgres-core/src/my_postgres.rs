@@ -423,6 +423,35 @@ impl MyPostgres {
             .await
     }
 
+    /// Inserts `entity`, or - when it conflicts with an existing row on `update_conflict_type` -
+    /// leaves that row untouched. Either way the row is read back into `TSelectEntity` within
+    /// the same statement: an atomic "get or create".
+    ///
+    /// Renders `INSERT ... ON CONFLICT ... DO SELECT RETURNING ...`, which needs PostgreSQL 19+.
+    pub async fn upsert_and_get_value<
+        's,
+        TSelectEntity: SelectEntity,
+        TInsertEntity: SqlInsertModel + std::fmt::Debug,
+    >(
+        &self,
+        table_name: &str,
+        update_conflict_type: UpdateConflictType<'s>,
+        entity: &TInsertEntity,
+        #[cfg(feature = "with-logs-and-telemetry")] telemetry_context: Option<&MyTelemetryContext>,
+    ) -> Result<TSelectEntity, MyPostgresError> {
+        self.connection
+            .upsert_and_get_value(
+                table_name,
+                &update_conflict_type,
+                entity,
+                self.sql_request_timeout,
+                is_debug(table_name, "upsert_and_get_value"),
+                #[cfg(feature = "with-logs-and-telemetry")]
+                telemetry_context,
+            )
+            .await
+    }
+
     #[deprecated(note = "Please use delete instead")]
     pub async fn delete_db_entity<TWhereModel: SqlWhereModel + std::fmt::Debug>(
         &self,

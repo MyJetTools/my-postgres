@@ -252,7 +252,7 @@ impl SqlOperationWithRetries {
     ) -> Result<u64, MyPostgresError> {
         let mut attempt_no = 0;
 
-        let ctx = RequestContext::new(
+        let mut ctx = RequestContext::new(
             self.sql_request_timeout,
             "execute_sql with retires".to_string(),
             self.is_debug,
@@ -261,6 +261,11 @@ impl SqlOperationWithRetries {
         );
 
         loop {
+            if attempt_no > 0 {
+                // An attempt is an event of its own: numbered as it starts
+                ctx.renumber();
+            }
+
             let result = self.connection.execute_sql(&sql, &ctx).await;
 
             match result {
@@ -284,7 +289,7 @@ impl SqlOperationWithRetries {
     ) -> Result<Vec<TEntity>, MyPostgresError> {
         let mut attempt_no = 0;
 
-        let ctx = RequestContext::new(
+        let mut ctx = RequestContext::new(
             self.sql_request_timeout,
             "execute_sql_as_vec with retires".to_string(),
             self.is_debug,
@@ -293,6 +298,11 @@ impl SqlOperationWithRetries {
         );
 
         loop {
+            if attempt_no > 0 {
+                // An attempt is an event of its own: numbered as it starts
+                ctx.renumber();
+            }
+
             let result = self
                 .connection
                 .execute_sql_as_vec(&sql, |row| TEntity::from(row), &ctx)
@@ -557,6 +567,44 @@ impl SqlOperationWithRetries {
             let result = self
                 .connection
                 .insert_or_update_db_entity(
+                    table_name,
+                    &update_conflict_type,
+                    entity,
+                    self.sql_request_timeout,
+                    self.is_debug,
+                    #[cfg(feature = "with-logs-and-telemetry")]
+                    telemetry_context,
+                )
+                .await;
+
+            match result {
+                Ok(result) => return Ok(result),
+                Err(err) => {
+                    self.handle_error(err, attempt_no).await?;
+                    attempt_no += 1;
+                }
+            }
+        }
+    }
+
+    // Safe to retry: if an attempt inserted the row but its response got lost, the next attempt
+    // hits the conflict and returns that same row.
+    pub async fn upsert_and_get_value<
+        's,
+        TSelectEntity: SelectEntity,
+        TInsertEntity: SqlInsertModel + std::fmt::Debug,
+    >(
+        &self,
+        table_name: &str,
+        update_conflict_type: UpdateConflictType<'s>,
+        entity: &TInsertEntity,
+        #[cfg(feature = "with-logs-and-telemetry")] telemetry_context: Option<&MyTelemetryContext>,
+    ) -> Result<TSelectEntity, MyPostgresError> {
+        let mut attempt_no = 0;
+        loop {
+            let result = self
+                .connection
+                .upsert_and_get_value(
                     table_name,
                     &update_conflict_type,
                     entity,

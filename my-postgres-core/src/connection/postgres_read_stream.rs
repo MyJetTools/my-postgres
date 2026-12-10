@@ -4,9 +4,9 @@ use std::{
     sync::{atomic::AtomicBool, Arc},
 };
 
-use tokio_postgres::RowStream;
+use tokio_postgres::{Row, RowStream};
 
-use futures_util::{pin_mut, TryStreamExt};
+use futures_util::{pin_mut, Stream, TryStreamExt};
 
 use crate::{sql_select::SelectEntity, MyPostgresError};
 
@@ -111,8 +111,9 @@ impl<TEntity: SelectEntity + Send + Sync + 'static> PostgresReadStream<TEntity> 
     }
 }
 
+/// `stream` - a [`RowStream`]: any stream of rows, for the tests
 async fn start_reading<TEntity: SelectEntity + Send + Sync + 'static>(
-    stream: RowStream,
+    stream: impl Stream<Item = Result<Row, tokio_postgres::Error>>,
     sender: tokio::sync::mpsc::Sender<Result<TEntity, MyPostgresError>>,
     connected: Arc<AtomicBool>,
     sql: String,
@@ -175,5 +176,80 @@ async fn start_reading<TEntity: SelectEntity + Send + Sync + 'static>(
                 break;
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "with-logs-and-telemetry"))]
+mod tests {
+    use std::{
+        sync::{atomic::AtomicBool, Arc},
+        time::Duration,
+    };
+
+    use my_telemetry::MyTelemetryContext;
+    use tokio_postgres::Row;
+
+    use crate::{
+        postgres_telemetry::test_telemetry::*, sql::SelectBuilder, sql_select::SelectEntity,
+        RequestContext,
+    };
+
+    struct NoRows;
+
+    impl SelectEntity for NoRows {
+        fn from(_: &Row) -> Self {
+            unreachable!("The stream has no rows")
+        }
+
+        fn fill_select_fields(_: &mut SelectBuilder) {}
+
+        fn get_order_by_fields() -> Option<&'static str> {
+            None
+        }
+
+        fn get_group_by_fields() -> Option<&'static str> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn the_read_of_a_stream_comes_before_the_events_of_its_consumer() {
+        const PROCESS: i64 = 1_700_000_000_000_312;
+        let _telemetry_on = start().await;
+        let telemetry = MyTelemetryContext::Single(PROCESS);
+
+        let ctx = RequestContext::new(
+            Duration::from_secs(5),
+            "read stream".to_string(),
+            false,
+            Some(&telemetry),
+        );
+
+        let (end_tx, end_rx) = tokio::sync::oneshot::channel();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
+        let reading = tokio::spawn(super::start_reading::<NoRows>(
+            rows_until(end_rx),
+            sender,
+            Arc::new(AtomicBool::new(true)),
+            "select 1".to_string(),
+            ctx,
+        ));
+
+        // The consumer works on the rows while the stream is read
+        write_other_event(&telemetry, "consumer");
+        write_other_event(&telemetry, "consumer");
+
+        end_tx.send(()).unwrap();
+        assert!(receiver.recv().await.is_none());
+        reading.await.unwrap();
+
+        assert_eq!(
+            vec![
+                (2, "consumer".to_string()),
+                (3, "consumer".to_string()),
+                (1, "read stream".to_string()),
+            ],
+            written(PROCESS)
+        );
     }
 }

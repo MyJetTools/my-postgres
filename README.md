@@ -199,6 +199,7 @@ All examples in this README are written **without** the telemetry feature.
 | `bulk_insert_db_entities_if_not_exists(table, &[entity])` | `()` | Note the reversed argument order vs. the method above |
 | `update_db_entity(&entity, table)` | `u64` | `TEntity: SqlUpdateModel + SqlWhereModel` |
 | `insert_or_update_db_entity(table, UpdateConflictType, &entity)` | `()` | `ON CONFLICT ... DO UPDATE` |
+| `upsert_and_get_value(table, UpdateConflictType, &entity)` | `TSelectEntity` | Get-or-create: `ON CONFLICT ... DO SELECT RETURNING ...` returns the inserted row, or the existing one untouched. **PostgreSQL 19+** |
 | `bulk_insert_or_update_db_entity(table, UpdateConflictType, &[entity])` | `()` | Returns `Err(MyPostgresError::Other)` on an empty slice (does not panic) |
 | `concurrent_insert_or_update_single_entity(table, &where, create_fn, update_fn)` | `ConcurrentOperationResult<TModel>` | `e_tag`-gated read-modify-write; see the enum below |
 | `delete(table, &where)` | `()` | |
@@ -298,7 +299,9 @@ blocks once 2048 unconsumed rows have queued up. Consequences worth knowing:
   reconnects) and surfaces as an `Err` from `get_next()`. Errors are terminal —
   stop iterating once you get one.
 - Telemetry (with `with-logs-and-telemetry`) is written when the stream finishes, and
-  a failure logs how many rows were successfully pulled before the error.
+  a failure logs how many rows were successfully pulled before the error. The event
+  carries the numbers the operation took as it started, so the trace puts it before the
+  events your code writes while it consumes the rows.
 
 ### Collecting helpers
 
@@ -392,6 +395,7 @@ pub struct MinMaxKeySelectDto {
 - Update: mark keys with `#[primary_key]`; call `update_db_entity(&dto, TABLE)` to generate `UPDATE ... SET ... WHERE ...`.
 - Insert or update: derive both `InsertDbEntity` and `UpdateDbEntity`; call `insert_or_update_db_entity(TABLE, UpdateConflictType::OnPrimaryKeyConstraint(PK_NAME.into()), &dto)` to emit `ON CONFLICT ON CONSTRAINT {PK_NAME} DO UPDATE`. Append a trailing `Option<&MyTelemetryContext>` argument only when `with-logs-and-telemetry` is enabled — see [Calling convention](#calling-convention-read-this-before-the-api-reference).
 - Insert if not exists: `insert_db_entity_if_not_exists(&dto, TABLE)` -> `ON CONFLICT DO NOTHING`. The `ON CONFLICT DO NOTHING` clause is hardcoded by the impl — no `UpdateConflictType`/constraint name is taken.
+- Get or create (**PostgreSQL 19+**): `upsert_and_get_value(TABLE, UpdateConflictType::OnUniqueColumnNameConstraint("username".into()), &dto)` -> `ON CONFLICT (username) DO SELECT RETURNING ...`. One atomic statement: inserts the row, or on conflict leaves the existing row untouched, and returns whichever row is there. The argument derives `InsertDbEntity` (+ `Debug`), the result type derives `SelectDbEntity` — the same struct, or a different one (e.g. one that also reads a `bigserial` id the insert does not carry). A conflict target is mandatory for `DO SELECT`. Older servers reject the statement as a syntax error.
 - Delete: derive `WhereDbModel` for filters; call `delete(TABLE, &where_dto)` (`delete_db_entity` is deprecated).
 - Select: derive `SelectDbEntity` + `WhereDbModel`; use `query_rows` (Vec), `query_single_row` (Option), or `query_rows_as_stream` (streamed). Group-by also supported via `#[group_by]` / `#[sql]`.
 - Bulk select: combine `BulkSelectDbEntity` (+ optional `SelectDbEntity`); build `BulkSelectBuilder` and call `bulk_query_rows_with_transformation` to batch requests by `line_no`. For a `UNION` of several where-models against one select model, use `bulk_query` / `bulk_query_with_transformation` instead.
@@ -436,6 +440,27 @@ postgres_client
         UpdateConflictType::OnPrimaryKeyConstraint(PK_NAME.into()),
         &KeyValueDto { client_id, key, value },
         // + a trailing Option<&MyTelemetryContext> when "with-logs-and-telemetry" is on
+    )
+    .await?;
+
+// Get or create (PostgreSQL 19+)
+#[derive(InsertDbEntity, Debug)]
+pub struct NewUserDto {
+    pub username: String,
+}
+
+#[derive(SelectDbEntity)]
+pub struct UserDto {
+    pub id: i64, // bigserial: filled by the database, so NewUserDto does not carry it
+    pub username: String,
+}
+
+// INSERT INTO users(username) VALUES ($1) ON CONFLICT (username) DO SELECT RETURNING id,username
+let user: UserDto = postgres_client
+    .upsert_and_get_value(
+        TABLE,
+        UpdateConflictType::OnUniqueColumnNameConstraint("username".into()),
+        &NewUserDto { username },
     )
     .await?;
 
